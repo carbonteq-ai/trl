@@ -1,34 +1,38 @@
 """Per-micro-batch padding trim in GRPO log-prob computation (CarbonTeq)."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
-import pytest
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from trl.trainer.grpo_trainer import GRPOTrainer, _pad_completion, _trim_to_real_tokens
+from trl.trainer.utils import add_fused_lm_head
 
 
 def _model():
     torch.manual_seed(0)
     config = Qwen2Config(
-        vocab_size=97, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
-        num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=128,
+        vocab_size=97,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
     )
     return Qwen2ForCausalLM(config).eval()
 
 
-def _fake_trainer(model, chunk):
-    trainer = SimpleNamespace(
+def _fake_trainer(model):
+    # Log-probs go through the fused LM head, as in the trainer.
+    add_fused_lm_head(model, temperature=1.0, outputs=("log_probs", "entropy"))
+    return SimpleNamespace(
         temperature=1.0,
-        model_kwarg_keys={"input_ids", "attention_mask", "logits_to_keep"},
-        logits_chunk_size=chunk,
-        accelerator=SimpleNamespace(unwrap_model=lambda m: m, is_main_process=True),
+        accelerator=SimpleNamespace(unwrap_model=lambda m: m, is_main_process=True, autocast=nullcontext),
         _entropy_bonus_enabled=False,
         _is_vlm=False,
     )
-    trainer._get_last_hidden_state = lambda *a, **k: GRPOTrainer._get_last_hidden_state(trainer, *a, **k)
-    return trainer
 
 
 def _batch():
@@ -50,11 +54,10 @@ def test_trim_keeps_only_the_real_extent_of_a_row():
     assert _pad_completion(torch.ones(1, 2), 5).tolist() == [[1, 1, 0, 0, 0]]
 
 
-@pytest.mark.parametrize("chunk", [None, 2])
-def test_trimmed_logps_match_the_padded_computation_at_real_tokens(chunk):
+def test_trimmed_logps_match_the_padded_computation_at_real_tokens():
     model = _model()
     input_ids, attention_mask, completion_mask = _batch()
-    trainer = _fake_trainer(model, chunk)
+    trainer = _fake_trainer(model)
     with torch.no_grad():
         trimmed, entropies, _ = GRPOTrainer._get_per_token_logps_and_entropies(
             trainer, model, input_ids, attention_mask, 5, batch_size=1, compute_entropy=True

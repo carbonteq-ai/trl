@@ -4,7 +4,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from trl.trainer.grpo_config import GRPOConfig
 from trl.trainer.grpo_trainer import GRPOTrainer, _validate_precomputed_advantages
 
 
@@ -89,15 +88,6 @@ def test_small_kl_is_positive_and_masked_overflow_has_no_gradient():
     expected = (torch.expm1(delta) - delta).mean().float()
     torch.testing.assert_close(loss, expected, atol=1e-12, rtol=5e-4)
     torch.testing.assert_close(grad, torch.tensor([[-0.00005, 0.0, 0.00005]]), atol=1e-8, rtol=1e-4)
-
-
-def test_precomputed_advantages_require_rollout_path_not_liger(tmp_path):
-    with pytest.raises(ValueError, match="Liger"):
-        GRPOConfig(
-            output_dir=str(tmp_path),
-            use_precomputed_advantages=True,
-            use_liger_kernel=True,
-        )
 
 
 def test_precomputed_advantages_are_token_aligned_and_finite():

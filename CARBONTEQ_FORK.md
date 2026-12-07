@@ -1,5 +1,99 @@
 # CarbonTeq TRL fork ledger
 
+## Candidate in progress: carry the fork onto upstream main (2026-12-07)
+
+Status: candidate, uncommitted merge on branch `codex/carbonteq-v1.20-candidate`
+(worktree `../trl-next`). Not published; no version assigned yet.
+
+Base. Upstream main `b1e22ad6` (6 Dec 2026, `1.20.0.dev0`) is merged into
+`carbonteq-v1.12.0.post15` (`290c03d8`), the same pattern as the 1.12.0 update
+(`6a5532e2`). This deviates from the rebase procedure below ("from the intended
+stable tag"): upstream `v1.19.0` caps `vllm<0.35` and lacks the December SDPO
+PEFT-EMA fix (#6829), and the consumer is moving to a vLLM 0.35-based fork. Open
+decision: re-target the merge to upstream `v1.20.0` once tagged (rerere keeps the
+resolutions), or amend the procedure for a pinned main commit.
+
+Rule applied to every conflict: keep the CarbonTeq behavior unless upstream now
+provides the same or better behavior; superseded changes are listed here.
+
+Asynchronous generation (decision D8 in Posttrain `docs/plan/sdpo-into-trl-fork.md`).
+Upstream `AsyncGRPOTrainer` (stable since #8288) is server-only ("There is no
+colocate mode"), needs separate GPUs, has no reference model/KL and is
+staleness-bounded off-policy; upstream `GRPOTrainer` still generates multi-turn
+rollouts in lock-step batches. The fork's colocated async path is therefore kept,
+repackaged as a slim layer instead of the former ~1000-line rewrite of
+`trl/generation/vllm_generation.py`:
+
+- `trl/generation/vllm_generation.py` is upstream plus four overridable hooks
+  (`_create_colocated_engine`, `_wake_weights_for_generation`,
+  `_generate_colocated`, `_finish_colocated_generation`) whose defaults are the
+  upstream behavior, and a re-export of `_accumulate_spec_decode_metrics`
+  (+37/-14 lines against upstream).
+- `trl/generation/carbonteq_vllm.py` (new): `CarbonTeqVLLMGeneration` with
+  `request_mode="async"` (lazy in-process `AsyncLLM` via `create_async_session`,
+  owned by `AsyncVllmSession`), native LoRA sync (`weight_sync_mode="lora"`,
+  bitsandbytes base kept quantized, level-1 sleep), IPC full-weight sync with a
+  weight-version check, speculative config,
+  non-conflicting engine kwargs, weight-name prefix, bounded request waves,
+  runtime metrics, raw-logprob parity probe (`score_completion_logprobs`). It
+  adopts upstream's `validate_lora_for_vllm_sync` and `round_lora_rank`.
+- `trl/generation/carbonteq_vllm_metrics.py` (new): metric trackers/helpers with
+  no vLLM import.
+- `trl/generation/async_vllm_session.py` unchanged. GRPO and IW-OPD construct
+  `CarbonTeqVLLMGeneration`; other trainers keep upstream `VLLMGeneration`.
+
+Kept (GRPO): `rollout_func(..., inputs=)` (now passed only when the function
+accepts `inputs`, so upstream-style `rollout_func(prompts, trainer)` still works),
+group-atomic admission (`retained_input_indices`, `admission_loss_scale`),
+rollout `is_truncated`, dynamic/active sampling and oversampling, precomputed
+advantages, `peft_reference`, vLLM policy-parity probe (scored with the plain
+forward at temperature 1, since the fused head is bound to the training
+temperature), per-micro-batch padding trim (adapted to the fused head and the
+new `sampling_mask`), long-episode-only checkpointing and per-layer compile,
+opt-in Transformers sampled-score receipts, `expm1` KL with masked log-ratios,
+all fork GRPO config fields. RLOO `peft_reference`; IW-OPD `rollout_func`.
+
+Superseded by upstream (dropped):
+- GRPO chunked log-prob path (`logits_chunk_size`, `_get_last_hidden_state`) and
+  float16-to-float32 scoring in GRPO/RLOO: upstream's fused LM head
+  (`add_fused_lm_head`, `trl/kernels/chunked_logprob.py`) never materializes the
+  logits, accumulates in float32 and differentiates the entropy. The config
+  field is accepted and ignored with a `FutureWarning`.
+- Deferred vLLM importance sampling from training log-probs
+  (`vllm_importance_sampling_from_training_logps`): upstream computes the ratio
+  in the loss from the detached training log-probs. Field accepted, ignored,
+  `FutureWarning`. The auto-merge had kept both paths (double correction); the
+  fork path was removed.
+- MoE aux-loss detection (`num_experts_per_tok`) in SFT/DPO/KTO/RLOO/GRPO:
+  upstream detects `output_router_logits` and defaults `router_aux_loss_coef` to
+  the model config's coefficient (consumer-visible default change).
+- post15 DPO `sft` loss from gathered log-probabilities: upstream does the same.
+- LoRA-merge unmerge-on-failure in the vLLM weight iterator: upstream merges
+  out of place (#8269).
+- `datasets<4.7` cap: the Verifiers fork now allows `datasets<6`, and upstream
+  uses the 4.7 API at runtime (consumer must raise its pin).
+- Liger GRPO/JSD paths: upstream deprecated Liger in GRPO and removed it from the
+  experimental distillation trainers.
+
+Dropped by decision (user, 2026-12-07): Uno speculative decoding. vLLM 0.35 removed
+Model Runner V1, on which the vLLM fork's Uno proposer depended; Uno is not ported
+to Model Runner V2 for now. The policy-plus-Uno composite LoRA
+(`_compose_lora_adapters`) and its tests are removed, and
+`CarbonTeqVLLMGeneration` rejects `speculative_config={"method": "uno"}`.
+DFlash and MTP remain available through `vllm_speculative_config`.
+
+Dropped (unused by Posttrain; re-add if needed): the fork delta to
+`trl/experimental/async_grpo/*` (upstream moved the trainer to
+`trl/trainer/async_grpo_trainer.py`; `RolloutSample` and `RolloutQueueDataset`
+live there now) and the drain-before-update admission gate in
+`trl/experimental/async_distillation/*` (upstream rewrote its weight sync).
+
+Release gates still open: assign the version; point the `vllm` extra at the new
+CarbonTeq vLLM fork release (still `f09e4479`); focused CPU tests; a GPU smoke on
+the 8 GB card with Qwen3.5-0.8B covering colocated async LoRA sync and sleep;
+Posttrain contract tests after the consumer changes (`datasets>=4.7`,
+`trl.trainer.async_grpo_trainer` imports, `router_aux_loss_coef` default).
+
 Candidate distribution version `1.12.0.post15` is post14 plus one change: a
 memory-efficient DPO `sft` loss term (below). Branch `codex/dpo-sft-logps`
 starts at `092a8a01` (the post14 ledger record on top of the immutable post14

@@ -1,21 +1,17 @@
 import asyncio
 import os
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+from peft import LoraConfig
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from trl.generation import vllm_generation
-from trl.generation.vllm_generation import (
-    VLLMGeneration,
-    _accumulate_spec_decode_metrics,
-    _compose_lora_adapters,
-    _compute_spec_decode_counter_delta,
-)
+from trl.generation import carbonteq_vllm, carbonteq_vllm_metrics, vllm_generation
+from trl.generation.carbonteq_vllm import CarbonTeqVLLMGeneration as VLLMGeneration
+from trl.generation.carbonteq_vllm_metrics import _accumulate_spec_decode_metrics, _compute_spec_decode_counter_delta
 
 
 _DISTRIBUTED_ENVIRONMENT_VARIABLES = (
@@ -25,6 +21,42 @@ _DISTRIBUTED_ENVIRONMENT_VARIABLES = (
     "MASTER_ADDR",
     "MASTER_PORT",
 )
+
+
+@pytest.fixture(autouse=True)
+def fake_models_are_peft_by_attribute(monkeypatch):
+    """Fakes carrying `peft_config` count as PEFT models in the upstream base class and the CarbonTeq subclass."""
+    for module in (vllm_generation, carbonteq_vllm):
+        monkeypatch.setattr(module, "is_peft_model", lambda model: hasattr(model, "peft_config"))
+    if not hasattr(carbonteq_vllm, "LoRARequest"):  # vLLM is not installed in CPU-only test environments
+        monkeypatch.setattr(carbonteq_vllm, "LoRARequest", _FakeLoRARequest, raising=False)
+
+
+class _FakeLoRARequest:
+    def __init__(self, lora_name, lora_int_id, lora_path, load_inplace=False):
+        self.lora_name, self.lora_int_id, self.lora_path, self.load_inplace = (
+            lora_name,
+            lora_int_id,
+            lora_path,
+            load_inplace,
+        )
+
+
+class _PeftFakeMixin:
+    """The PEFT surface upstream `VLLMGeneration` and `validate_lora_for_vllm_sync` read."""
+
+    active_adapters = ["default"]
+
+    def modules(self):
+        return []
+
+    def get_base_model(self):
+        embeddings = (SimpleNamespace(weight=object()), SimpleNamespace(weight=object()))
+        return SimpleNamespace(
+            get_input_embeddings=lambda: embeddings[0],
+            get_output_embeddings=lambda: embeddings[1],
+            named_modules=lambda: [],
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -65,12 +97,14 @@ def test_speculative_counters_are_reported_as_per_generation_deltas():
 
 def test_colocated_generation_collects_vllm_runtime_metrics():
     generation = object.__new__(VLLMGeneration)
+    generation.request_mode = "batch"
+    generation._kv_cache_peak_tracker = None
     generation.mode = "colocate"
     generation.speculative_config = {"method": "mtp", "num_speculative_tokens": 1}
     generation.last_generation_metrics = {}
     generation._spec_decode_counter_snapshot = {}
     generation._kv_cache_capacity_tokens = 4096.0
-    generation._kv_cache_peak_tracker = vllm_generation._VllmRuntimeMetricsTracker()
+    generation._kv_cache_peak_tracker = carbonteq_vllm_metrics._VllmRuntimeMetricsTracker()
     generation._kv_cache_peak_tracker.peak_usage_ratio = 0.625
     generation._kv_cache_peak_tracker.prefix_query_tokens = 160.0
     generation._kv_cache_peak_tracker.prefix_hit_tokens = 120.0
@@ -100,7 +134,7 @@ def test_colocated_generation_collects_vllm_runtime_metrics():
 
 
 def test_runtime_tracker_accumulates_prefix_cache_tokens_and_retains_kv_peak():
-    tracker = vllm_generation._VllmRuntimeMetricsTracker()
+    tracker = carbonteq_vllm_metrics._VllmRuntimeMetricsTracker()
 
     tracker.record(
         SimpleNamespace(kv_cache_usage=0.25, prefix_cache_stats=SimpleNamespace(queries=100, hits=64)), None
@@ -225,8 +259,8 @@ def test_colocated_engine_receives_speculative_config(monkeypatch):
         wait_for_everyone=lambda: None,
     )
     speculative = {"method": "qwen3_next_mtp", "num_speculative_tokens": 2}
-    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda: True)
-    monkeypatch.setattr(vllm_generation, "LLM", FakeLLM, raising=False)
+    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda *args, **kwargs: True)
+    monkeypatch.setattr(carbonteq_vllm, "LLM", FakeLLM, raising=False)
 
     VLLMGeneration(
         model=FakeModel(),
@@ -265,8 +299,8 @@ def test_colocated_engine_allows_bounded_sequence_waves(monkeypatch):
         local_process_index=0,
         wait_for_everyone=lambda: None,
     )
-    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda: True)
-    monkeypatch.setattr(vllm_generation, "LLM", FakeLLM, raising=False)
+    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda *args, **kwargs: True)
+    monkeypatch.setattr(carbonteq_vllm, "LLM", FakeLLM, raising=False)
 
     VLLMGeneration(
         model=FakeModel(),
@@ -283,9 +317,9 @@ def test_colocated_engine_allows_bounded_sequence_waves(monkeypatch):
 def test_async_colocated_engine_is_lazy_and_refreshes_lora_on_its_serving_loop(monkeypatch):
     captured = {}
 
-    class FakePeftModel:
+    class FakePeftModel(_PeftFakeMixin):
         name_or_path = "model"
-        peft_config = {"default": SimpleNamespace(r=8)}
+        peft_config = {"default": LoraConfig(r=8)}
 
         def named_modules(self):
             return []
@@ -334,10 +368,11 @@ def test_async_colocated_engine_is_lazy_and_refreshes_lora_on_its_serving_loop(m
         wait_for_everyone=lambda: None,
     )
     model = FakePeftModel()
-    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda: True)
+    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda *args, **kwargs: True)
     monkeypatch.setattr(vllm_generation, "is_peft_model", lambda value: value is model)
-    monkeypatch.setattr(vllm_generation, "AsyncEngineArgs", lambda **kwargs: SimpleNamespace(**kwargs), raising=False)
-    monkeypatch.setattr(vllm_generation, "AsyncLLM", FakeAsyncLLM, raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "is_peft_model", lambda value: value is model)
+    monkeypatch.setattr(carbonteq_vllm, "AsyncEngineArgs", lambda **kwargs: SimpleNamespace(**kwargs), raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "AsyncLLM", FakeAsyncLLM, raising=False)
     monkeypatch.setattr(
         vllm_generation,
         "LoRARequest",
@@ -467,11 +502,12 @@ def test_async_colocated_engine_streams_full_weights_and_commits_policy_version(
         wait_for_everyone=lambda: None,
     )
     model = FakeModel()
-    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda: True)
+    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda *args, **kwargs: True)
     monkeypatch.setattr(vllm_generation, "is_peft_model", lambda _value: False)
-    monkeypatch.setattr(vllm_generation, "AsyncEngineArgs", lambda **kwargs: SimpleNamespace(**kwargs), raising=False)
-    monkeypatch.setattr(vllm_generation, "AsyncLLM", FakeAsyncLLM, raising=False)
-    monkeypatch.setattr(vllm_generation, "_create_ipc_trainer_engine", create_transfer)
+    monkeypatch.setattr(carbonteq_vllm, "is_peft_model", lambda _value: False)
+    monkeypatch.setattr(carbonteq_vllm, "AsyncEngineArgs", lambda **kwargs: SimpleNamespace(**kwargs), raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "AsyncLLM", FakeAsyncLLM, raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "_create_ipc_trainer_engine", create_transfer)
 
     generation = VLLMGeneration(
         model=model,
@@ -506,6 +542,8 @@ def test_async_colocated_engine_streams_full_weights_and_commits_policy_version(
 
 def test_async_request_mode_rejects_synchronous_batch_generation():
     generation = object.__new__(VLLMGeneration)
+    generation.request_mode = "batch"
+    generation._kv_cache_peak_tracker = None
     generation.request_mode = "async"
 
     with pytest.raises(RuntimeError, match="create_async_session"):
@@ -514,6 +552,8 @@ def test_async_request_mode_rejects_synchronous_batch_generation():
 
 def test_colocated_generation_sends_bounded_request_waves_in_order():
     generation = object.__new__(VLLMGeneration)
+    generation.request_mode = "batch"
+    generation._kv_cache_peak_tracker = None
     generation.max_num_seqs = 2
     generation._lora_request = None
     calls = []
@@ -527,7 +567,7 @@ def test_colocated_generation_sends_bounded_request_waves_in_order():
     prompts = [{"prompt_token_ids": [index]} for index in range(5)]
     sampling_params = object()
 
-    outputs = generation._generate_colocated_waves(prompts, sampling_params)
+    outputs = generation._generate_colocated(prompts, sampling_params)
 
     assert [[row["prompt_token_ids"] for row in call[0]] for call in calls] == [[[0], [1]], [[2], [3]], [[4]]]
     assert [output.prompt_token_ids for output in outputs] == [[0], [1], [2], [3], [4]]
@@ -558,8 +598,8 @@ def test_explicit_runtime_stats_setting_is_accepted_for_speculative_metrics(monk
         local_process_index=0,
         wait_for_everyone=lambda: None,
     )
-    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda: True)
-    monkeypatch.setattr(vllm_generation, "LLM", FakeLLM, raising=False)
+    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda *args, **kwargs: True)
+    monkeypatch.setattr(carbonteq_vllm, "LLM", FakeLLM, raising=False)
 
     VLLMGeneration(
         model=FakeModel(),
@@ -592,6 +632,8 @@ def test_weight_name_prefix_is_applied_at_the_vllm_boundary():
     captured = []
     loader = SimpleNamespace(load_weights=lambda weights: captured.extend(weights))
     generation = object.__new__(VLLMGeneration)
+    generation.request_mode = "batch"
+    generation._kv_cache_peak_tracker = None
     generation.mode = "colocate"
     generation.weight_name_prefix = "language_model."
     generation.llm = SimpleNamespace(
@@ -618,75 +660,6 @@ def test_weight_name_prefix_is_applied_at_the_vllm_boundary():
     ]
 
 
-def test_composite_uno_adapter_preserves_policy_and_draft_deltas(tmp_path):
-    policy = tmp_path / "policy"
-    uno = tmp_path / "uno"
-    composite = tmp_path / "composite"
-    policy.mkdir()
-    uno.mkdir()
-    (policy / "adapter_config.json").write_text('{"r": 2, "lora_alpha": 4}')
-    (uno / "adapter_config.json").write_text('{"r": 3, "lora_alpha": 6, "target_modules": ["q_proj"]}')
-    save_file(
-        {
-            "base_model.model.model.layers.0.q_proj.lora_A.weight": torch.ones(2, 4),
-            "base_model.model.model.layers.0.q_proj.lora_B.weight": torch.ones(5, 2),
-        },
-        policy / "adapter_model.safetensors",
-    )
-    save_file(
-        {
-            "model.layers.0.q_proj.lora_A.weight": torch.full((3, 4), 2.0),
-            "model.layers.0.q_proj.lora_B.weight": torch.full((5, 3), 3.0),
-        },
-        uno / "adapter_model.safetensors",
-    )
-
-    assert _compose_lora_adapters(policy, uno, composite) == 5
-
-    with safe_open(composite / "adapter_model.safetensors", framework="pt", device="cpu") as handle:
-        a = handle.get_tensor("model.layers.0.q_proj.lora_A.weight")
-        b = handle.get_tensor("model.layers.0.q_proj.lora_B.weight")
-    assert torch.equal(a[:2], torch.ones(2, 4))
-    assert torch.equal(a[2:], torch.full((3, 4), 2.0))
-    assert torch.equal(b[:, :2], torch.full((5, 2), 2.0))
-    assert torch.equal(b[:, 2:], torch.full((5, 3), 6.0))
-
-
-def test_merged_lora_iterator_always_restores_trainable_adapter(monkeypatch):
-    events = []
-
-    class FakePeftModel:
-        prefix = "lora_"
-
-        def parameters(self):
-            return [torch.nn.Parameter(torch.ones(1))]
-
-        def named_parameters(self):
-            yield "base_model.model.layer.base_layer.weight", torch.nn.Parameter(torch.ones(1))
-
-        def merge_adapter(self):
-            events.append("merge")
-
-        def unmerge_adapter(self):
-            events.append("unmerge")
-
-    model = FakePeftModel()
-    generation = object.__new__(VLLMGeneration)
-    generation.model = model
-    generation.weight_name_prefix = None
-    generation._dist = SimpleNamespace(
-        is_fsdp=False,
-        gather_params=lambda _parameters: nullcontext(),
-    )
-    monkeypatch.setattr(vllm_generation, "is_peft_model", lambda value: value is model)
-
-    weights = generation._iter_named_params()
-    assert next(weights)[0] == "layer.weight"
-    weights.close()
-
-    assert events == ["merge", "unmerge"]
-
-
 def test_colocated_lora_sync_exports_adapter_without_merging_base_weights(monkeypatch):
     captured = {}
 
@@ -694,11 +667,11 @@ def test_colocated_lora_sync_exports_adapter_without_merging_base_weights(monkey
         def __init__(self, **kwargs):
             captured.update(kwargs)
 
-    class FakePeftModel:
+    class FakePeftModel(_PeftFakeMixin):
         name_or_path = "model"
 
         def __init__(self):
-            self.peft_config = {"default": SimpleNamespace(r=8)}
+            self.peft_config = {"default": LoraConfig(r=8)}
             self.saved = []
 
         def named_modules(self):
@@ -718,9 +691,10 @@ def test_colocated_lora_sync_exports_adapter_without_merging_base_weights(monkey
         local_process_index=0,
         wait_for_everyone=lambda: None,
     )
-    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda: True)
+    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda *args, **kwargs: True)
     monkeypatch.setattr(vllm_generation, "is_peft_model", lambda value: value is model)
-    monkeypatch.setattr(vllm_generation, "LLM", FakeLLM, raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "is_peft_model", lambda value: value is model)
+    monkeypatch.setattr(carbonteq_vllm, "LLM", FakeLLM, raising=False)
     monkeypatch.setattr(
         vllm_generation,
         "LoRARequest",
@@ -753,11 +727,11 @@ def test_colocated_lora_sync_applies_composite_model_prefix_to_disposable_adapte
         def __init__(self, **kwargs):
             pass
 
-    class FakePeftModel:
+    class FakePeftModel(_PeftFakeMixin):
         name_or_path = "model"
 
         def __init__(self):
-            self.peft_config = {"default": SimpleNamespace(r=8)}
+            self.peft_config = {"default": LoraConfig(r=8)}
 
         def named_modules(self):
             return []
@@ -781,9 +755,10 @@ def test_colocated_lora_sync_applies_composite_model_prefix_to_disposable_adapte
         local_process_index=0,
         wait_for_everyone=lambda: None,
     )
-    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda: True)
+    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda *args, **kwargs: True)
     monkeypatch.setattr(vllm_generation, "is_peft_model", lambda value: value is model)
-    monkeypatch.setattr(vllm_generation, "LLM", FakeLLM, raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "is_peft_model", lambda value: value is model)
+    monkeypatch.setattr(carbonteq_vllm, "LLM", FakeLLM, raising=False)
     monkeypatch.setattr(
         vllm_generation,
         "LoRARequest",
@@ -812,6 +787,8 @@ def test_colocated_lora_sync_applies_composite_model_prefix_to_disposable_adapte
 def test_colocated_lora_wake_does_not_reload_immutable_quantized_base(monkeypatch):
     calls = []
     generation = object.__new__(VLLMGeneration)
+    generation.request_mode = "batch"
+    generation._kv_cache_peak_tracker = None
     generation.mode = "colocate"
     generation.enable_sleep_mode = True
     generation.weight_sync_mode = "lora"
@@ -819,7 +796,7 @@ def test_colocated_lora_wake_does_not_reload_immutable_quantized_base(monkeypatc
         wake_up=lambda *, tags: calls.append(("wake_up", tags)),
         collective_rpc=lambda method: calls.append(("collective_rpc", method)),
     )
-    monkeypatch.setattr(vllm_generation, "empty_cache", lambda: calls.append(("empty_cache",)))
+    monkeypatch.setattr(carbonteq_vllm, "empty_cache", lambda: calls.append(("empty_cache",)))
 
     generation._wake_weights_for_generation()
 
@@ -829,6 +806,8 @@ def test_colocated_lora_wake_does_not_reload_immutable_quantized_base(monkeypatc
 def test_colocated_full_weight_wake_restores_current_actor_not_checkpoint(monkeypatch):
     calls = []
     generation = object.__new__(VLLMGeneration)
+    generation.request_mode = "batch"
+    generation._kv_cache_peak_tracker = None
     generation.mode = "colocate"
     generation.enable_sleep_mode = True
     generation.weight_sync_mode = "full"
@@ -838,7 +817,7 @@ def test_colocated_full_weight_wake_restores_current_actor_not_checkpoint(monkey
         wake_up=lambda *, tags: calls.append(("wake_up", tags)),
         collective_rpc=lambda method: calls.append(("collective_rpc", method)),
     )
-    monkeypatch.setattr(vllm_generation, "empty_cache", lambda: calls.append(("empty_cache",)))
+    monkeypatch.setattr(carbonteq_vllm, "empty_cache", lambda: calls.append(("empty_cache",)))
 
     generation._wake_weights_for_generation()
 
@@ -853,6 +832,8 @@ def test_colocated_full_weight_wake_restores_current_actor_not_checkpoint(monkey
 def test_colocated_sleep_level_preserves_native_lora_base(sync_mode, expected_level):
     calls = []
     generation = object.__new__(VLLMGeneration)
+    generation.request_mode = "batch"
+    generation._kv_cache_peak_tracker = None
     generation.mode = "colocate"
     generation.enable_sleep_mode = True
     generation.weight_sync_mode = sync_mode
@@ -867,6 +848,8 @@ def test_colocated_policy_parity_probe_teacher_forces_observed_tokens(monkeypatc
     calls = []
     captured = {}
     generation = object.__new__(VLLMGeneration)
+    generation.request_mode = "batch"
+    generation._kv_cache_peak_tracker = None
     generation.mode = "colocate"
     generation.tensor_parallel_size = 1
     generation.enable_sleep_mode = False
@@ -894,7 +877,7 @@ def test_colocated_policy_parity_probe_teacher_forces_observed_tokens(monkeypatc
             )
         ]
 
-    monkeypatch.setattr(vllm_generation, "SamplingParams", fake_sampling_params, raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "SamplingParams", fake_sampling_params, raising=False)
     generation._generate_colocated_waves = fake_generate
 
     result = generation.score_completion_logprobs([[1, 2]], [[10, 11]])
@@ -913,6 +896,8 @@ def test_colocated_policy_parity_probe_teacher_forces_observed_tokens(monkeypatc
 def test_async_colocated_policy_parity_probe_uses_serving_session(monkeypatch):
     captured = {}
     generation = object.__new__(VLLMGeneration)
+    generation.request_mode = "batch"
+    generation._kv_cache_peak_tracker = None
     generation.mode = "colocate"
     generation.request_mode = "async"
     generation.tensor_parallel_size = 1
@@ -936,7 +921,7 @@ def test_async_colocated_policy_parity_probe_uses_serving_session(monkeypatch):
             ]
 
     generation._async_session = FakeSession()
-    monkeypatch.setattr(vllm_generation, "SamplingParams", lambda **kwargs: kwargs, raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "SamplingParams", lambda **kwargs: kwargs, raising=False)
 
     result = generation.score_completion_logprobs([[1, 2]], [[10, 11]])
 
@@ -962,8 +947,9 @@ def test_lora_sync_rejects_unsupported_execution_shapes(monkeypatch):
         local_process_index=0,
         wait_for_everyone=lambda: None,
     )
-    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda: True)
+    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda *args, **kwargs: True)
     monkeypatch.setattr(vllm_generation, "is_peft_model", lambda _: False)
+    monkeypatch.setattr(carbonteq_vllm, "is_peft_model", lambda _: False)
 
     with pytest.raises(ValueError, match="requires a PEFT model"):
         VLLMGeneration(

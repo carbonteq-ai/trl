@@ -20,10 +20,12 @@ from ..import_utils import is_vllm_available
 __all__ = []
 
 if is_vllm_available():
+    from .carbonteq_vllm import CarbonTeqVLLMGeneration
     from .vllm_generation import VLLMGeneration
 
-    __all__.append("VLLMGeneration")
+    __all__.extend(["CarbonTeqVLLMGeneration", "VLLMGeneration"])
 
 from .async_vllm_session import AsyncGenerationRequest, AsyncVllmSession, SessionPhase
+
 
 __all__.extend(["AsyncGenerationRequest", "AsyncVllmSession", "SessionPhase"])
