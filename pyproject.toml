@@ -87,7 +87,7 @@ test = [
     "pytest",
 ]
 vllm = [
-    "vllm @ git+https://github.com/carbonteq-ai/vllm.git@f09e4479123d348cee87d217c695a22f9b2daacc",
+    "vllm @ git+https://github.com/carbonteq-ai/vllm.git@c4589562072bf3233f7f3e88aeea0c321117a7ae",
     "aiohttp>=3.13.3",
     "requests",
 ]
