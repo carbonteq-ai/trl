@@ -1,5 +1,60 @@
 # CarbonTeq TRL fork ledger
 
+## Candidate: multi-turn self-distillation trainer (2026-12-08, 1.20.0.dev2)
+
+Status: local candidate on branch `codex/carbonteq-v1.20-sdpo` (worktree `../trl-sdpo`),
+on top of the published `carbonteq-v1.20.0.dev1` (`6acc3e16`). Not tagged, pushed or
+published yet; the Posttrain 0.5.0 release session owns tag, push and index upload.
+Posttrain plan: `docs/plan/sdpo-into-trl-fork.md` (Milestones 1-3).
+
+What it adds (new files only; upstream `SDPOTrainer`, `loss_utils` and `teacher_sync`
+are unchanged and reused):
+
+- `trl/experimental/sdpo/multiturn_types.py`: `TokenChain`/`ChainSegment` (exact action
+  tokens with sampling log-probabilities, rendered context with its messages),
+  `TeacherContext` (privileged first message, per-turn notes as tool-result suffix or
+  user message, extra user notes, copy or muted teacher thinking, truncation at a turn
+  with separately weighted extra turns, stop-decision turn, decision points, weight),
+  `AlignedEpisode`.
+- `multiturn_render.py`: student and teacher sequences with aligned prediction
+  positions; token classes `all`, `tail`, `reasoning+calls`,
+  `reasoning+calls+decision`, `calls`, `calls+anchor`, `calls+anchor+decision`;
+  untrained tool-call parameter values; turn selection. Ported from the AutomationBench
+  SDPO runner (`sdpo_ab_runner.py`, `sdpo_online.py`, payload-v2 of 2026-12-07).
+- `multiturn_loss.py`: chunked, checkpointed top-k (+ tail) divergence with the clamped
+  importance ratio `min(exp(logp - logp_rollout), cap)`, extra-turn, anchor and
+  one-sided Bernoulli decision terms, per-layer compile and length-gated checkpointing,
+  and `ema_update` over PEFT adapter state.
+- `multiturn_trainer.py`: `MultiTurnSDPOTrainer` — rounds of externally collected
+  episodes, accumulation, clip, EMA after every optimizer step, OOM skip, frozen adapter
+  teacher (`teacher_update_rate=0`, `teacher_adapter=`), `existing_adapters="keep"`;
+  `save_checkpoint`/`from_checkpoint` with student, teacher, anchor, AdamW and RNG state.
+- `trl/generation/lora_hot_swap.py`: `LoRAHotSwap` (an `AsyncVllmSession` policy
+  synchronizer: remove, add, prefix-cache reset) and `LoRARolloutEngine` (colocated
+  `AsyncLLM` on its own loop thread with sleep level 1, for synchronous round trainers).
+
+Deliberate difference from the reference runner: the free-text tool-call parameter
+skip is found on all assistant tokens. The runner computed it after a `calls` mask had
+already dropped the `<tool_call>` opener, so under `calls` masks it never matched.
+
+Tests (CPU, tiny Qwen3.5 Think model): `tests/experimental/test_multiturn_sdpo_render.py`,
+`test_multiturn_sdpo_loss.py` (loss and gradients against a full-logit reference within
+1e-6), `test_multiturn_sdpo_trainer.py` (rounds, frozen teacher, bit-exact checkpoint
+resume, hot swap and rollout engine with fake engines). With `tests/experimental/test_sdpo_trainer.py`
+and `tests/test_async_vllm_session.py`: 71 passed (torch 2.14.1 CPU).
+
+Parity against the payload (scripts and results kept outside the repositories, in the
+Posttrain session notes `sdpo-parity/`): rendering and selection equal on 1,376 cases from
+two recorded 0.8B rounds; on Qwen3.5-0.8B bf16 (RTX 3070 Ti) per-episode losses and
+importance ratios are bit-identical, gradients differ only by the payload's own bf16
+run-to-run noise, and two rounds give step losses equal to 4 significant digits and an
+adapter max-abs difference of 8.0e-5 against 7.9e-5 payload-vs-payload.
+
+Consumer GPU smoke (Posttrain `train.self_distill`, RTX 3070 Ti 8 GB, vLLM 0.35 fork,
+Qwen3.5-0.8B LoRA r8): two rounds of 4 two-turn episodes through `LoRARolloutEngine`
+(adapter v0 then v1 hot-swapped), 8/8 episodes admitted as exact chains, 4 optimizer
+steps, importance ratios 1.0006 and 1.0016, peak 5.2 GiB, checkpoint and adapter exported.
+
 ## Candidate in progress: carry the fork onto upstream main (2026-12-07)
 
 Status: published development release `carbonteq-v1.20.0.dev1` from branch

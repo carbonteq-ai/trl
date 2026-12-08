@@ -117,6 +117,8 @@ class MultiTurnSDPOTrainer:
             given, into the teacher). The anchor adapter, when used, is the student at construction.
         teacher_adapter: Optional PEFT adapter directory for the teacher. With `config.teacher_update_rate == 0`
             this is on-policy distillation from a frozen adapter teacher of the same base model.
+        existing_adapters: `"reset"` (default) sets an already loaded teacher (and anchor) adapter to the student
+            (or `teacher_adapter`); `"keep"` leaves adapters the caller already loaded untouched.
 
     Usage:
         ```python
@@ -133,12 +135,16 @@ class MultiTurnSDPOTrainer:
         config: MultiTurnSDPOConfig | None = None,
         start_adapter: str | Path | None = None,
         teacher_adapter: str | Path | None = None,
+        existing_adapters: str = "reset",
     ) -> None:
         from peft import load_peft_weights
 
         self.model, self.tokenizer = model, tokenizer
         self.config = config or MultiTurnSDPOConfig()
         config = self.config
+        if existing_adapters not in ("reset", "keep"):
+            raise ValueError("existing_adapters must be 'reset' or 'keep'")
+        self._keep_existing = existing_adapters == "keep"
         if config.student_adapter not in model.peft_config:
             raise ValueError(f"the model has no student adapter {config.student_adapter!r}")
         if start_adapter is not None:
@@ -168,7 +174,9 @@ class MultiTurnSDPOTrainer:
         model, config = self.model, self.config
         if name not in model.peft_config:
             model.add_adapter(name, model.peft_config[config.student_adapter])
-        _set_peft_state(model, {k: v.clone() for k, v in state.items()}, name)
+            _set_peft_state(model, {k: v.clone() for k, v in state.items()}, name)
+        elif not self._keep_existing:
+            _set_peft_state(model, {k: v.clone() for k, v in state.items()}, name)
         for parameter_name, parameter in model.named_parameters():
             if f".{name}." in parameter_name:
                 parameter.requires_grad_(False)

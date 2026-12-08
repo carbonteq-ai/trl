@@ -23,7 +23,7 @@ from transformers import AutoTokenizer
 
 from trl.experimental.sdpo import MultiTurnSDPOTrainer, TeacherContext
 from trl.experimental.sdpo.multiturn_trainer import save_adapter
-from trl.generation.lora_hot_swap import LoRAHotSwap
+from trl.generation.lora_hot_swap import LoRAHotSwap, LoRARolloutEngine
 
 from ..testing_utils import require_peft
 from .multiturn_sdpo_helpers import MODEL_ID, REPLIES, config, make_chain
@@ -145,3 +145,83 @@ class TestMultiTurnSDPOTrainer:
         swap = LoRAHotSwap(SimpleNamespace())
         with pytest.raises(FileNotFoundError):
             swap.stage(tmp_path)
+
+
+def _fake_vllm(monkeypatch):
+    lora = ModuleType("vllm.lora.request")
+    lora.LoRARequest = lambda name, lora_int_id, path: SimpleNamespace(
+        lora_name=name, lora_int_id=lora_int_id, lora_path=path
+    )
+    vllm = ModuleType("vllm")
+    vllm.SamplingParams = lambda **kwargs: SimpleNamespace(**kwargs)
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "vllm.lora.request", lora)
+
+
+class FakeAsyncLLM:
+    def __init__(self):
+        self.calls, self.requests = [], []
+
+    async def add_lora(self, request):
+        self.calls.append(("add", request.lora_int_id))
+        return True
+
+    async def remove_lora(self, lora_id):
+        self.calls.append(("remove", lora_id))
+        return True
+
+    async def reset_prefix_cache(self):
+        self.calls.append(("reset",))
+        return True
+
+    async def sleep(self, level=1):
+        self.calls.append(("sleep", level))
+
+    async def wake_up(self, tags=None):
+        self.calls.append(("wake", tuple(tags or ())))
+
+    async def abort(self, request_id):
+        self.calls.append(("abort", request_id))
+
+    def shutdown(self):
+        self.calls.append(("shutdown",))
+
+    async def generate(self, prompt, sampling_params, request_id, lora_request=None):
+        self.requests.append((prompt["prompt_token_ids"], sampling_params, lora_request))
+        ids = [t + 100 for t in prompt["prompt_token_ids"]][:2]
+        logprobs = [{token: SimpleNamespace(logprob=-0.5)} for token in ids]
+        yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=ids, logprobs=logprobs)])
+
+
+def test_lora_rollout_engine_round_trip(tmp_path, monkeypatch):
+    _fake_vllm(monkeypatch)
+    adapter = tmp_path / "v0"
+    adapter.mkdir()
+    (adapter / "adapter_model.safetensors").write_bytes(b"x")
+    fake = FakeAsyncLLM()
+    engine = LoRARolloutEngine({"model": "m"}, name_prefix="sd", engine=fake)
+    try:
+        assert engine.engine_kwargs["enable_lora"] and engine.engine_kwargs["enable_sleep_mode"]
+        assert engine.load_adapter(adapter) == "sd-v1"
+        results = engine.generate([[1, 2, 3], [4]], {"temperature": 1.0, "max_tokens": 2})
+        assert results == [([101, 102], [-0.5, -0.5]), ([104], [-0.5])]
+        prompt, params, lora = fake.requests[0]
+        assert prompt == [1, 2, 3] and params.logprobs == 0 and params.n == 1 and lora.lora_int_id == 2
+        engine.suspend()
+        assert engine.load_adapter(adapter) == "sd-v2"
+        assert engine.version == 2 and len(engine.history) == 2
+    finally:
+        engine.close()
+    assert fake.calls[:2] == [("add", 2), ("reset",)]
+    assert ("sleep", 1) in fake.calls and ("wake", ("weights",)) in fake.calls and fake.calls[-1] == ("shutdown",)
+
+
+@require_peft
+def test_keep_existing_adapters(tokenizer):
+    model = build_model()
+    teacher = adapter_state(model, "sdpo_teacher")
+    MultiTurnSDPOTrainer(model, tokenizer, config(), existing_adapters="keep")
+    assert all(torch.equal(v, teacher[k]) for k, v in adapter_state(model, "sdpo_teacher").items())
+    MultiTurnSDPOTrainer(model, tokenizer, config())
+    student = adapter_state(model, "default")
+    assert all(torch.equal(v, student[k]) for k, v in adapter_state(model, "sdpo_teacher").items())
