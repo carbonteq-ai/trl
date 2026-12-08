@@ -12,8 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .multiturn_config import MultiTurnSDPOConfig
+from .multiturn_trainer import MultiTurnSDPOTrainer, RoundResult
+from .multiturn_types import AlignedEpisode, ChainSegment, DecisionPoint, TeacherContext, TokenChain
 from .sdpo_config import SDPOConfig
 from .sdpo_trainer import SDPOTrainer
 
 
-__all__ = ["SDPOConfig", "SDPOTrainer"]
+__all__ = [
+    "AlignedEpisode",
+    "ChainSegment",
+    "DecisionPoint",
+    "MultiTurnSDPOConfig",
+    "MultiTurnSDPOTrainer",
+    "RoundResult",
+    "SDPOConfig",
+    "SDPOTrainer",
+    "TeacherContext",
+    "TokenChain",
+]
