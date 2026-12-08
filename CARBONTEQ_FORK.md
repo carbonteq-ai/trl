@@ -2,11 +2,11 @@
 
 ## Candidate in progress: carry the fork onto upstream main (2026-12-07)
 
-Status: candidate, uncommitted merge on branch `codex/carbonteq-v1.20-candidate`
-(worktree `../trl-next`). Not published. Version `1.20.0.dev1`: the base is upstream
+Status: published development release `carbonteq-v1.20.0.dev1` from branch
+`codex/carbonteq-v1.20-candidate` (worktree `../trl-next`). Version `1.20.0.dev1`: the base is upstream
 main (`1.20.0.dev0`), not a release, so the fork takes the next dev number, as the
 vLLM fork does (`0.29.1.dev4`); it is served only from CarbonTeq's index. The
-`vllm` extra points at the vLLM v0.35 fork candidate (unpublished), and
+`vllm` extra points at the vLLM fork release `carbonteq-v0.35.0.post1` (`e7fc2e7b`), and
 `is_vllm_available` accepts vLLM 0.35.x (upstream main still stops at 0.34.x).
 
 Base. Upstream main `b1e22ad6` (6 Dec 2026, `1.20.0.dev0`) is merged into
