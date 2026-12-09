@@ -878,7 +878,7 @@ def test_colocated_policy_parity_probe_teacher_forces_observed_tokens(monkeypatc
         ]
 
     monkeypatch.setattr(carbonteq_vllm, "SamplingParams", fake_sampling_params, raising=False)
-    generation._generate_colocated_waves = fake_generate
+    generation._generate_colocated = fake_generate
 
     result = generation.score_completion_logprobs([[1, 2]], [[10, 11]])
 

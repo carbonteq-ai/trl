@@ -673,7 +673,7 @@ class CarbonTeqVLLMGeneration(VLLMGeneration):
             self.llm.wake_up(tags=["kv_cache"])
         prompts = [{"prompt_token_ids": sequence} for sequence in all_sequences]
         with profiler:
-            all_outputs = self._generate_colocated_waves(prompts, sampling_params)
+            all_outputs = self._generate_colocated(prompts, sampling_params)
         all_logprobs = extract_actual_prompt_logprobs(all_outputs, all_prompt_lengths)
         self._sleep_colocated_engine()
 

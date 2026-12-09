@@ -1,5 +1,18 @@
 # CarbonTeq TRL fork ledger
 
+## Fix: colocated parity scoring after the 1.20 port (2026-12-09, 1.20.0.dev3)
+
+Branch `codex/carbonteq-v1.20-sdpo`, on top of `carbonteq-v1.20.0.dev2` (`ef3e0375`).
+
+`VLLMGeneration.score_completion_logprobs` (`trl/generation/carbonteq_vllm.py`) still
+called `_generate_colocated_waves`, which the 1.20 port folded into
+`_generate_colocated` (same bounded request waves with the session LoRA). Every
+colocated GRPO step that runs the actor/sampler parity probe therefore failed with
+`AttributeError`. Found by Posttrain's first 0.5.0 TRL GRPO qualification
+(LFM2.5-1.2B with DFlash rollouts on an RTX 3070 Ti 8 GB). The probe now calls
+`_generate_colocated`; `tests/test_vllm_generation.py` patches that name, so the test
+fails if the probe calls a method the class does not define.
+
 ## Candidate: multi-turn self-distillation trainer (2026-12-08, 1.20.0.dev2)
 
 Status: local candidate on branch `codex/carbonteq-v1.20-sdpo` (worktree `../trl-sdpo`),
