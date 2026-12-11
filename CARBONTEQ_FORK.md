@@ -1,5 +1,25 @@
 # CarbonTeq TRL fork ledger
 
+## Fix: serve the training LoRA without reloading it every model step (2026-12-11, 1.20.0.dev4)
+
+Branch `codex/carbonteq-v1.20-sdpo`, on top of `carbonteq-v1.20.0.dev3` (`d0f6fa30`).
+
+Native LoRA weight sync (`weight_sync_mode="lora"`, `trl/generation/carbonteq_vllm.py`) put one
+`LoRARequest(..., load_inplace=True)` on every generation request. vLLM's LRU worker LoRA manager reloads a
+`load_inplace` adapter whenever it is activated (`add_adapter`: `lora_int_id not in list_adapters() or
+load_inplace`), and adapters are activated on every model step, so the adapter was re-read from disk and
+re-installed continuously during collection. A py-spy profile of the vLLM EngineCore during a Posttrain
+Qwen3.5-4B GRPO collection (32 episodes in flight, RTX PRO 6000) showed 45-89% of the busy loop in
+`LoRAModel.from_local_checkpoint`, `from_lora_tensors`, `remove_adapter` and `set_lora`.
+
+Now `_lora_request` (with `load_inplace=True`) is used only to refresh the adapter once per policy version:
+the async session's `synchronize_policy` already removes and re-adds it, and batch generation calls the
+engine's `add_lora` once after each `sync_weights` (`_colocated_lora_request`). Generation requests carry
+`_serving_lora_request`, the same adapter id and path without `load_inplace`. Regression tests in
+`tests/test_vllm_generation.py` (`test_async_lora_requests_name_the_adapter_and_only_the_refresh_reloads_it`,
+`test_batch_lora_generation_reloads_once_per_sync`) fail on dev3 and pass here. Upstream TRL uses merged or
+NCCL weight sync for vLLM, so this delta stays with the fork's native LoRA path.
+
 ## Fix: colocated parity scoring after the 1.20 port (2026-12-09, 1.20.0.dev3)
 
 Branch `codex/carbonteq-v1.20-sdpo`, on top of `carbonteq-v1.20.0.dev2` (`ef3e0375`).

@@ -327,7 +327,12 @@ class CarbonTeqVLLMGeneration(VLLMGeneration):
             validate_lora_for_vllm_sync(model)
         self.weight_sync_mode = weight_sync_mode
         self._lora_directory = None
+        # `_lora_request` refreshes the adapter in place after a weight sync; `_serving_lora_request` names the same
+        # adapter on generation requests. vLLM reloads a `load_inplace` adapter every time it activates it, i.e. on
+        # every model step whose batch carries it, so generation must not carry `load_inplace`.
         self._lora_request = None
+        self._serving_lora_request = None
+        self._lora_refresh_pending = False
         self._async_engine_args = None
         self._async_session = None
         self._observe_runtime_metrics = True
@@ -347,6 +352,9 @@ class CarbonTeqVLLMGeneration(VLLMGeneration):
         if self.weight_sync_mode == "lora":
             self._lora_directory = tempfile.TemporaryDirectory(prefix="trl-vllm-lora-")
             self._lora_request = LoRARequest("trl-training-policy", 1, self._lora_directory.name, load_inplace=True)
+            self._serving_lora_request = LoRARequest(
+                "trl-training-policy", 1, self._lora_directory.name, load_inplace=False
+            )
             from ..trainer.async_grpo_trainer import round_lora_rank
 
             max_rank = max(config.r for config in model.peft_config.values())
@@ -408,6 +416,8 @@ class CarbonTeqVLLMGeneration(VLLMGeneration):
             self.model.save_pretrained(self._lora_directory.name, safe_serialization=True)
             if self.weight_name_prefix is not None:
                 _prefix_lora_adapter_weights(self._lora_directory.name, self.weight_name_prefix)
+            # Batch generation reloads the adapter once, before its next generation call.
+            self._lora_refresh_pending = True
             return
         if self.request_mode == "async":
             raise RuntimeError("asynchronous full-weight synchronization runs through the session's IPC transfer")
@@ -469,7 +479,8 @@ class CarbonTeqVLLMGeneration(VLLMGeneration):
                 await engine.reset_prefix_cache()
 
             sleep_level = 1
-            default_lora_request = self._lora_request
+            # synchronize_policy reloads the adapter in place once per policy version; requests only name it.
+            default_lora_request = self._serving_lora_request
         else:
             owner_loop = asyncio.get_running_loop()
             client = _AsyncLLMWeightSyncClient(engine, owner_loop)
@@ -505,8 +516,8 @@ class CarbonTeqVLLMGeneration(VLLMGeneration):
         empty_cache()  # required to avoid OOM in some cases
         self.llm.wake_up(tags=["weights"])
         if self.weight_sync_mode == "lora":
-            # Level-1 sleep restores the CPU-backed base on wake; the adapter is refreshed by
-            # LoRARequest(load_inplace=True). reload_weights is unnecessary and unsupported by the bitsandbytes loader.
+            # Level-1 sleep restores the CPU-backed base on wake; the adapter is refreshed once per sync through
+            # `_colocated_lora_request`. reload_weights is unnecessary and unsupported by the bitsandbytes loader.
             return
         # Level 2 discards weights. Restore the trained actor, not the initial checkpoint.
         if self._llm_weights_sleeping:
@@ -541,10 +552,24 @@ class CarbonTeqVLLMGeneration(VLLMGeneration):
                     vllm_prompts[start : start + wave_size],
                     sampling_params=sampling_params,
                     use_tqdm=False,
-                    lora_request=self._lora_request,
+                    lora_request=self._colocated_lora_request(),
                 )
             )
         return outputs
+
+    def _colocated_lora_request(self) -> Any:
+        """The adapter for batch generation, reloaded in place once after each weight sync."""
+        if self._lora_request is None:
+            return None
+        if self._lora_refresh_pending:
+            engine = getattr(self.llm, "llm_engine", None)
+            if engine is None or not hasattr(engine, "add_lora"):
+                # Without an engine handle, keep the in-place request (one reload per model step).
+                return self._lora_request
+            if not engine.add_lora(self._lora_request):
+                raise RuntimeError("vLLM did not acknowledge the refreshed training LoRA adapter")
+            self._lora_refresh_pending = False
+        return self._serving_lora_request
 
     def _finish_colocated_generation(self) -> None:
         self._collect_generation_metrics()

@@ -958,3 +958,145 @@ def test_lora_sync_rejects_unsupported_execution_shapes(monkeypatch):
             processing_class=object(),
             weight_sync_mode="lora",
         )
+
+
+def _lora_request_factory(name, identifier, path, *, load_inplace):
+    return SimpleNamespace(lora_name=name, lora_int_id=identifier, lora_path=path, load_inplace=load_inplace)
+
+
+def test_async_lora_requests_name_the_adapter_and_only_the_refresh_reloads_it(monkeypatch):
+    """vLLM reloads a load_inplace adapter on every activation (every model step); requests must not carry it."""
+    added = []
+
+    class FakePeftModel(_PeftFakeMixin):
+        name_or_path = "model"
+        peft_config = {"default": LoraConfig(r=8)}
+
+        def named_modules(self):
+            return []
+
+        def save_pretrained(self, path, safe_serialization):
+            pass
+
+    class FakeEngine:
+        def __init__(self):
+            self.loaded = set()
+            self.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_size_tokens=8192))
+
+        async def list_loras(self):
+            return set(self.loaded)
+
+        async def remove_lora(self, identifier):
+            self.loaded.discard(identifier)
+
+        async def add_lora(self, request):
+            added.append(request)
+            self.loaded.add(request.lora_int_id)
+            return True
+
+        async def reset_prefix_cache(self):
+            pass
+
+        async def sleep(self, level=1):
+            pass
+
+        def shutdown(self):
+            pass
+
+    engine = FakeEngine()
+
+    class FakeAsyncLLM:
+        @classmethod
+        def from_engine_args(cls, args, **kwargs):
+            return engine
+
+    accelerator = SimpleNamespace(
+        state=SimpleNamespace(deepspeed_plugin=None, fsdp_plugin=None),
+        num_processes=1,
+        process_index=0,
+        local_process_index=0,
+        wait_for_everyone=lambda: None,
+    )
+    model = FakePeftModel()
+    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda *args, **kwargs: True)
+    monkeypatch.setattr(vllm_generation, "is_peft_model", lambda value: value is model)
+    monkeypatch.setattr(carbonteq_vllm, "is_peft_model", lambda value: value is model)
+    monkeypatch.setattr(carbonteq_vllm, "AsyncEngineArgs", lambda **kwargs: SimpleNamespace(**kwargs), raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "AsyncLLM", FakeAsyncLLM, raising=False)
+    monkeypatch.setattr(vllm_generation, "LoRARequest", _lora_request_factory, raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "LoRARequest", _lora_request_factory, raising=False)
+
+    generation = VLLMGeneration(
+        model=model,
+        accelerator=accelerator,
+        processing_class=object(),
+        request_mode="async",
+        weight_sync_mode="lora",
+        enable_sleep_mode=True,
+    )
+
+    async def exercise():
+        session = await generation.create_async_session()
+        await session.synchronize_policy("optimizer-step-0")
+        return session
+
+    session = asyncio.run(exercise())
+    assert [request.load_inplace for request in added] == [True]
+    assert session._default_lora_request.load_inplace is False
+    assert session._default_lora_request.lora_int_id == added[0].lora_int_id
+    assert session._default_lora_request.lora_path == added[0].lora_path
+
+
+def test_batch_lora_generation_reloads_once_per_sync(monkeypatch):
+    calls = {"add": [], "generate": []}
+
+    class FakeEngine:
+        vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_size_tokens=8192))
+
+        def add_lora(self, request):
+            calls["add"].append(request.load_inplace)
+            return True
+
+    class FakeLLM:
+        def __init__(self, **kwargs):
+            self.llm_engine = FakeEngine()
+
+        def generate(self, prompts, *, sampling_params, use_tqdm, lora_request):
+            calls["generate"].append(lora_request.load_inplace)
+            return [SimpleNamespace() for _ in prompts]
+
+    class FakePeftModel(_PeftFakeMixin):
+        name_or_path = "model"
+        peft_config = {"default": LoraConfig(r=8)}
+
+        def named_modules(self):
+            return []
+
+        def save_pretrained(self, path, safe_serialization):
+            pass
+
+    accelerator = SimpleNamespace(
+        state=SimpleNamespace(deepspeed_plugin=None, fsdp_plugin=None),
+        num_processes=1,
+        process_index=0,
+        local_process_index=0,
+        wait_for_everyone=lambda: None,
+    )
+    model = FakePeftModel()
+    monkeypatch.setattr(vllm_generation, "is_vllm_available", lambda *args, **kwargs: True)
+    monkeypatch.setattr(vllm_generation, "is_peft_model", lambda value: value is model)
+    monkeypatch.setattr(carbonteq_vllm, "is_peft_model", lambda value: value is model)
+    monkeypatch.setattr(carbonteq_vllm, "LLM", FakeLLM, raising=False)
+    monkeypatch.setattr(vllm_generation, "LoRARequest", _lora_request_factory, raising=False)
+    monkeypatch.setattr(carbonteq_vllm, "LoRARequest", _lora_request_factory, raising=False)
+
+    generation = VLLMGeneration(
+        model=model, accelerator=accelerator, processing_class=object(), weight_sync_mode="lora"
+    )
+    generation.sync_weights()
+    generation._generate_colocated([{"prompt": "a"}, {"prompt": "b"}], sampling_params=None)
+    generation._generate_colocated([{"prompt": "c"}], sampling_params=None)
+    generation.sync_weights()
+    generation._generate_colocated([{"prompt": "d"}], sampling_params=None)
+    assert calls["add"] == [True, True]  # one in-place reload per sync
+    assert calls["generate"] == [False, False, False]  # generation never carries load_inplace
